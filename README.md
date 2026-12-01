@@ -8,19 +8,17 @@ A thin glowing line that traces the MacBook notch to show battery level. Appears
 
 - 满电时线从刘海左上沿左边、底边、右边绕满一圈；电量越低线越短
 - 颜色：低电量模式 → 黄；电量 < 20% → 红；其余 → 绿
-- 充电时整条线缓慢呼吸；高性能模式时辉光慢速闪烁
+- 充电时整条线缓慢呼吸。系统能识别高性能模式时，辉光会慢速闪烁
 - 线条形状（底部连续圆角、两端沿屏幕圆角外弯）按 16 寸 MacBook Pro 实拍测量，按刘海高度等比例适配其他缩放和机型
-- 电量变化由系统通知驱动，不轮询，几乎不耗电
+- 电量和低电量模式由系统通知刷新。只有线条显示时，才每 5 秒检查高性能模式，或在电源通知不可用、首次读数失败时重试读取电量
+- 淡出结束后停止动画和定时检查。电量暂时读取失败时继续显示最近一次有效读数
 
 ## 安装
 
-要求：带刘海的 Mac，macOS 12 及以上。
+v1.0 要求带刘海的 Mac，运行 macOS 12 或更高版本。
 
-1. 从 [Releases](../../releases) 下载 `NotchBattery.zip`，解压后把 `NotchBattery.app` 拖进「应用程序」
-2. 第一次打开会被系统拦下（未经 Apple 公证）。到「系统设置 → 隐私与安全性」，在底部点「仍要打开」；或在终端运行：
-   ```bash
-   xattr -dr com.apple.quarantine /Applications/NotchBattery.app
-   ```
+1. 从 [GitHub Release v1.0](../../releases/tag/v1.0) 下载 `NotchBattery.zip`，解压后把 `NotchBattery.app` 拖进「应用程序」。更新前先退出正在运行的旧版
+2. 发布包未经 Apple 公证，首次打开可能被系统拦下。前往「系统设置 → 隐私与安全性」，点「仍要打开」
 3. 开机自启：「系统设置 → 通用 → 登录项」，在「登录时打开」里点 + 选 NotchBattery
 
 ## 使用
@@ -36,6 +34,6 @@ A thin glowing line that traces the MacBook notch to show battery level. Appears
 ./build.sh
 ```
 
-需要 Xcode 命令行工具（`xcode-select --install`）。生成 `NotchBattery.app` 并复制到 `~/Applications`。
+需要在 macOS 上安装 Xcode 命令行工具（`xcode-select --install`）。脚本生成包含 arm64 和 x86_64 的通用应用，验证两种架构的部署目标均为 macOS 12.0，然后签名并校验应用包。所有检查通过后才替换仓库目录和 `~/Applications` 中的应用。替换过程中出错时，脚本会尝试恢复上一版。
 
 线宽、辉光、圆角、渐显时长等参数都在 `main.swift` 顶部，改完重新编译即可。调试参数：`--level 50` 固定显示 50%，`--charging` 模拟充电，`--lowpower` / `--highpower` 模拟能耗模式。

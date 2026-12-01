@@ -1,6 +1,7 @@
 // NotchBattery — 沿着刘海外沿画一条线显示电量。
 // 满电时线从左上沿刘海左边、底边、右边绕满一圈；电量越低线越短。
 import Cocoa
+import Darwin
 import IOKit.ps
 
 // ===== 可调参数 =====
@@ -26,7 +27,7 @@ let fadeInMin: Double = 0.2       // 从全隐到全显最少用时 (秒)，鼠�
 let fadeOutMin: Double = 0.2      // 从全显到全隐最少用时 (秒)
 let startupShow: Double = 1.5     // 启动后不管鼠标在哪都先显示这么久 (秒)，0 = 不提示
 let lowBattery = 20               // 低于此电量（且没开低电量模式）显示红色
-let blinkPeriod: Double = 4       // 高电量模式下辉光一次明暗循环的秒数
+let blinkPeriod: Double = 4       // 高性能模式下辉光一次明暗循环的秒数
 
 // 调试：--level 50 固定显示 50%，--charging 模拟充电，--lowpower / --highpower 模拟模式
 let args = CommandLine.arguments
@@ -37,29 +38,42 @@ let chargingOverride = args.contains("--charging")
 let lowPowerOverride = args.contains("--lowpower")
 let highPowerOverride = args.contains("--highpower")
 
-/// 系统「能耗模式」按电源分别设置；键名虽叫 LowPowerMode，值 0 自动 / 1 低电量 / 2 高性能
-@_silgen_name("IOPMCopyActivePMPreferences") func IOPMCopyActivePMPreferences() -> Unmanaged<CFDictionary>?
-func highPowerMode(onAC: Bool) -> Bool {
-    guard let all = IOPMCopyActivePMPreferences()?.takeRetainedValue() as? [String: Any],
+private typealias CopyPowerPreferences = @convention(c) () -> UnsafeRawPointer?
+
+// 私有接口仅用于可选的高性能模式闪烁。保留框架句柄，保证函数指针在进程内有效。
+private let copyPowerPreferences: CopyPowerPreferences? = {
+    guard let framework = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL) else { return nil }
+    guard let symbol = dlsym(framework, "IOPMCopyActivePMPreferences") else {
+        dlclose(framework)
+        return nil
+    }
+    return unsafeBitCast(symbol, to: CopyPowerPreferences.self)
+}()
+
+/// 较新的系统在部分机型上用 LowPowerMode 的值 2 表示高性能。
+private func highPowerMode(onAC: Bool) -> Bool {
+    guard let preferences = copyPowerPreferences?(),
+          let all = Unmanaged<CFDictionary>.fromOpaque(preferences).takeRetainedValue() as? [String: Any],
           let p = all[onAC ? "AC Power" : "Battery Power"] as? [String: Any] else { return false }
     return p["LowPowerMode"] as? Int == 2 || p["HighPowerMode"] as? Int == 1
 }
 
 struct Battery {
-    var level: Int        // 0–100
-    var charging: Bool
-    var onAC: Bool
+    let level: Int        // 0–100
+    let charging: Bool
+    let onAC: Bool
 }
 
 func readBattery() -> Battery? {
-    let info = IOPSCopyPowerSourcesInfo().takeRetainedValue()
-    let list = IOPSCopyPowerSourcesList(info).takeRetainedValue() as [CFTypeRef]
+    guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() else { return nil }
+    let list = sources as [CFTypeRef]
     for ps in list {
         guard let d = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any],
               d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
-              let cur = d[kIOPSCurrentCapacityKey] as? Int,
+              let cur = d[kIOPSCurrentCapacityKey] as? Int, cur >= 0,
               let max = d[kIOPSMaxCapacityKey] as? Int, max > 0 else { continue }
-        return Battery(level: cur * 100 / max,
+        return Battery(level: min(cur, max) * 100 / max,
                        charging: d[kIOPSIsChargingKey] as? Bool ?? false,
                        onAC: d[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue)
     }
@@ -77,7 +91,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let glow = CAShapeLayer()   // 线下方一条更宽、模糊的同色线
     let bar = CAShapeLayer()
     let lineGroup = CALayer()   // 装 glow + bar；充电呼吸作用在它上，辉光闪烁作用在 glow 上，两者可叠加
-    var source: CFRunLoopSource?
+    private var source: CFRunLoopSource?
+    private var mouseMonitor: Any?
+    private var battery: Battery?
+    private var lowPower = lowPowerOverride || ProcessInfo.processInfo.isLowPowerModeEnabled
+    private var highPower = false
+    private var renderedLevel: Int?
+    private var renderedColor: NSColor?
+    private var visibleTimer: Timer?
     var notchRect = NSRect.zero   // 屏幕坐标
     var targetAlpha: CGFloat = 0
     var fadeTimer: Timer?
@@ -101,32 +122,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         showUntil = CACurrentMediaTime() + startupShow
         DispatchQueue.main.asyncAfter(deadline: .now() + startupShow + 0.05) { [weak self] in self?.updateVisibility() }
-        rebuild()
-        NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]) { [weak self] _ in
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]) { [weak self] _ in
             self?.updateVisibility()
         }
         NotificationCenter.default.addObserver(self, selector: #selector(rebuild),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
 
-        // 电量变化时系统回调，不轮询
+        // 正常情况下由系统通知刷新电量。通知不可用时，仅在显示期间重试。
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         if let src = IOPSNotificationCreateRunLoopSource({ ctx in
-            Unmanaged<AppDelegate>.fromOpaque(ctx!).takeUnretainedValue().update()
+            guard let ctx = ctx else { return }
+            let app = Unmanaged<AppDelegate>.fromOpaque(ctx).takeUnretainedValue()
+            DispatchQueue.main.async { app.refreshBattery() }
         }, ctx)?.takeRetainedValue() {
-            CFRunLoopAddSource(CFRunLoopGetMain(), src, .defaultMode)
+            CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes)
             source = src
         }
-        // 低电量模式开关有系统通知；切换高性能模式没有，靠每 5 秒顺带检查一次
         NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
-            self?.update()
+            DispatchQueue.main.async { self?.refreshLowPowerMode() }
         }
-        Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.update() }
+        refreshBattery()
+        rebuild()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        fadeTimer?.invalidate()
+        visibleTimer?.invalidate()
+        if let source = source { CFRunLoopSourceInvalidate(source) }
+        if let mouseMonitor = mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
     }
 
     /// 找带刘海的内建屏，按刘海位置建窗口并画路径
     @objc func rebuild() {
+        fadeTimer?.invalidate()
+        fadeTimer = nil
         window?.orderOut(nil)
         window = nil
+        updateVisibleChecks()
+        updateAnimations()
         guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }),
               let left = screen.auxiliaryTopLeftArea,
               let right = screen.auxiliaryTopRightArea else { return }
@@ -218,8 +251,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bar.shadowOpacity = glowRadius > 0 ? 1 : 0
 
         window = w
-        w.orderFrontRegardless()
-        update()
         updateVisibility()
     }
 
@@ -234,15 +265,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if CACurrentMediaTime() < showUntil { targetAlpha = 1 }
 
         // 变亮变暗都限速，由计时器逐帧推进
-        if abs(w.alphaValue - targetAlpha) > 0.005, fadeTimer == nil {
+        if fadeTimer == nil, w.alphaValue != targetAlpha,
+           targetAlpha == 0 || abs(w.alphaValue - targetAlpha) > 0.005 {
             lastTick = CACurrentMediaTime()
-            let t = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in self?.fadeStep() }
+            let t = Timer(timeInterval: 1.0 / 60, target: self, selector: #selector(fadeStep),
+                          userInfo: nil, repeats: true)
             RunLoop.main.add(t, forMode: .common)
             fadeTimer = t
         }
     }
 
-    func fadeStep() {
+    @objc private func fadeStep() {
         guard let w = window else { fadeTimer?.invalidate(); fadeTimer = nil; return }
         let now = CACurrentMediaTime()
         let dt = now - lastTick, cur = w.alphaValue
@@ -250,34 +283,99 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                      : max(targetAlpha, cur - CGFloat(dt / fadeOutMin))
         lastTick = now
         w.alphaValue = next
+        if next > 0, !w.isVisible {
+            w.orderFrontRegardless()
+            if needsBatteryRetry { refreshBattery() }
+            updateVisibleChecks()
+            updateAnimations()
+        } else if next == 0, w.isVisible {
+            w.orderOut(nil)
+            updateVisibleChecks()
+            updateAnimations()
+        }
         if next == targetAlpha { fadeTimer?.invalidate(); fadeTimer = nil }
     }
 
-    func update() {
-        guard var b = readBattery() else { return }
-        if let lv = levelOverride { b.level = max(0, min(100, lv)) }
-        if chargingOverride { b.charging = true }
+    private func refreshBattery() {
+        let previousSource = battery?.onAC
+        if let reading = readBattery() { battery = reading }
+        updateBatteryLine()
+        if previousSource != battery?.onAC { updateVisibleChecks() }
+        updateAnimations()
+    }
 
-        let lowPower = lowPowerOverride || ProcessInfo.processInfo.isLowPowerModeEnabled
-        let highPower = highPowerOverride || (!lowPower && highPowerMode(onAC: b.onAC))
+    private func refreshLowPowerMode() {
+        lowPower = lowPowerOverride || ProcessInfo.processInfo.isLowPowerModeEnabled
+        updateBatteryLine()
+        updateVisibleChecks()
+        updateAnimations()
+    }
 
+    private func updateBatteryLine() {
+        guard let level = levelOverride.map({ max(0, min(100, $0)) }) ?? battery?.level else { return }
         // 低电量模式：黄；没开低电量模式且电量 < 20：红；其余：绿
-        let color: NSColor = lowPower ? .systemYellow : b.level < lowBattery ? .systemRed : .systemGreen
-        for l in [glow, bar] {
-            l.strokeColor = color.cgColor
-            l.shadowColor = color.cgColor
-            l.strokeEnd = CGFloat(b.level) / 100
+        let color: NSColor = lowPower ? .systemYellow : level < lowBattery ? .systemRed : .systemGreen
+        if color != renderedColor {
+            let strokeColor = color.cgColor
+            glow.strokeColor = strokeColor
+            bar.strokeColor = strokeColor
+            bar.shadowColor = strokeColor
+            renderedColor = color
         }
+        if level != renderedLevel {
+            glow.strokeEnd = CGFloat(level) / 100
+            bar.strokeEnd = CGFloat(level) / 100
+            renderedLevel = level
+        }
+    }
 
+    private var needsBatteryRetry: Bool { source == nil || battery == nil }
+
+    private var canCheckHighPower: Bool {
+        glowRadius > 0 && !highPowerOverride && !lowPower && battery != nil && copyPowerPreferences != nil
+    }
+
+    private func updateVisibleChecks() {
+        guard window?.isVisible == true, canCheckHighPower || needsBatteryRetry else {
+            visibleTimer?.invalidate()
+            visibleTimer = nil
+            highPower = false
+            return
+        }
+        refreshHighPowerMode()
+        guard visibleTimer == nil else { return }
+        let timer = Timer(timeInterval: 5, target: self, selector: #selector(checkVisiblePower),
+                          userInfo: nil, repeats: true)
+        timer.tolerance = 0.5
+        RunLoop.main.add(timer, forMode: .common)
+        visibleTimer = timer
+    }
+
+    @objc private func checkVisiblePower() {
+        if needsBatteryRetry { refreshBattery() }
+        refreshHighPowerMode()
+    }
+
+    private func refreshHighPowerMode() {
+        let enabled = canCheckHighPower && battery.map { highPowerMode(onAC: $0.onAC) } == true
+        guard enabled != highPower else { return }
+        highPower = enabled
+        updateAnimations()
+    }
+
+    private func updateAnimations() {
+        let visible = window?.isVisible == true && (renderedLevel ?? 0) > 0
+        let charging = chargingOverride || battery?.charging == true
         // 充电时整条线缓慢呼吸
-        setLoop(on: b.charging, layer: lineGroup, key: "pulse", from: 1, to: 0.35, half: 1.4)
-        // 高电量模式时辉光慢速闪烁
-        setLoop(on: highPower, layer: glow, key: "blink", from: glow.opacity, to: glow.opacity * 0.1, half: blinkPeriod / 2)
+        setLoop(on: visible && charging, layer: lineGroup, key: "pulse", from: 1, to: 0.35, half: 1.4)
+        // 高性能模式时辉光慢速闪烁
+        setLoop(on: visible && glowRadius > 0 && (highPowerOverride || highPower),
+                layer: glow, key: "blink", from: glow.opacity, to: glow.opacity * 0.1, half: blinkPeriod / 2)
     }
 
     func setLoop(on: Bool, layer: CALayer, key: String, from: Float, to: Float, half: Double) {
+        guard on != (layer.animation(forKey: key) != nil) else { return }
         guard on else { layer.removeAnimation(forKey: key); return }
-        guard layer.animation(forKey: key) == nil else { return }
         let a = CABasicAnimation(keyPath: "opacity")
         a.fromValue = from; a.toValue = to
         a.duration = half; a.autoreverses = true; a.repeatCount = .infinity
