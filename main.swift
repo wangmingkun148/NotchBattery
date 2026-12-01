@@ -27,6 +27,11 @@ let fadeOutMin: Double = 0.2      // 从全显到全隐最少用时 (秒)
 let startupShow: Double = 1.5     // 启动后不管鼠标在哪都先显示这么久 (秒)，0 = 不提示
 let lowBattery = 20               // 低于此电量（且没开低电量模式）显示红色
 let blinkPeriod: Double = 4       // 高电量模式下辉光一次明暗循环的秒数
+// 充电：空着的那段路径上有小点从末端流向线头
+let flowDotSize: CGFloat = 1.5    // 小点直径 (pt)
+let flowSpacing: CGFloat = 12     // 小点间距 (pt)
+let flowSpeed: CGFloat = 24       // 流动速度 (pt/秒)
+let flowGlow: CGFloat = 3         // 小点辉光半径 (pt)，0 = 无
 
 // 调试：--level 50 固定显示 50%，--charging 模拟充电，--lowpower / --highpower 模拟模式
 let args = CommandLine.arguments
@@ -76,7 +81,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let track = CAShapeLayer()
     let glow = CAShapeLayer()   // 线下方一条更宽、模糊的同色线
     let bar = CAShapeLayer()
-    let lineGroup = CALayer()   // 装 glow + bar；充电呼吸作用在它上，辉光闪烁作用在 glow 上，两者可叠加
+    let lineGroup = CALayer()   // 装 glow + bar
+    let flow = CAShapeLayer()   // 充电时空段上流动的小点
     var source: CFRunLoopSource?
     var notchRect = NSRect.zero   // 屏幕坐标
     var targetAlpha: CGFloat = 0
@@ -152,6 +158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let view = NSView(frame: NSRect(origin: .zero, size: frame.size))
         view.wantsLayer = true
+        view.layer!.isHidden = true   // 窗口初始全透明
         w.contentView = view
 
         // 刘海在窗口坐标中：x ∈ [pad, pad+notchW]，y ∈ [pad, 顶]
@@ -193,7 +200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         lineGroup.removeFromSuperlayer()
         lineGroup.frame = view.bounds
-        for l in [track, glow, bar] {
+        for l in [track, glow, bar, flow] {
             l.removeFromSuperlayer()
             l.frame = view.bounds
             l.path = path
@@ -206,6 +213,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         view.layer!.addSublayer(lineGroup)
         lineGroup.addSublayer(glow)
         lineGroup.addSublayer(bar)
+        view.layer!.addSublayer(flow)
+        // 小点 = 长度 0 的虚线段 + 圆头；虚线相位匀速增加，点就沿路径往起点方向移动
+        flow.lineWidth = flowDotSize
+        flow.lineDashPattern = [0, NSNumber(value: Double(flowSpacing))]
+        flow.strokeEnd = 1
+        flow.shadowOffset = .zero
+        flow.shadowRadius = flowGlow
+        flow.shadowOpacity = flowGlow > 0 ? 1 : 0
+        flow.isHidden = true
+        flow.removeAllAnimations()
         track.strokeColor = NSColor.white.withAlphaComponent(trackAlpha).cgColor
         track.lineCap = .butt
         // 辉光：宽线做高斯模糊（边缘柔和，不会像一条粗线）；细线本身再带一圈紧贴的小光晕
@@ -250,6 +267,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                      : max(targetAlpha, cur - CGFloat(dt / fadeOutMin))
         lastTick = now
         w.alphaValue = next
+        w.contentView?.layer?.isHidden = next <= 0   // 完全隐藏时停掉所有图层绘制和动画渲染
         if next == targetAlpha { fadeTimer?.invalidate(); fadeTimer = nil }
     }
 
@@ -269,8 +287,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             l.strokeEnd = CGFloat(b.level) / 100
         }
 
-        // 充电时整条线缓慢呼吸
-        setLoop(on: b.charging, layer: lineGroup, key: "pulse", from: 1, to: 0.35, half: 1.4)
+        // 充电时空段上的小点流向线头
+        flow.strokeColor = color.cgColor
+        flow.shadowColor = color.cgColor
+        flow.strokeStart = CGFloat(b.level) / 100
+        flow.isHidden = !b.charging || b.level >= 100
+        if flow.isHidden {
+            flow.removeAnimation(forKey: "flow")
+        } else if flow.animation(forKey: "flow") == nil {
+            let a = CABasicAnimation(keyPath: "lineDashPhase")
+            a.fromValue = 0; a.toValue = flowSpacing
+            a.duration = Double(flowSpacing / flowSpeed); a.repeatCount = .infinity
+            flow.add(a, forKey: "flow")
+        }
         // 高电量模式时辉光慢速闪烁
         setLoop(on: highPower, layer: glow, key: "blink", from: glow.opacity, to: glow.opacity * 0.1, half: blinkPeriod / 2)
     }
