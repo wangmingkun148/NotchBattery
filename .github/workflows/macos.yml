@@ -1,0 +1,49 @@
+name: macOS build
+
+on:
+  push:
+    paths:
+      - main.swift
+      - build.sh
+      - .github/workflows/macos.yml
+  pull_request:
+    paths:
+      - main.swift
+      - build.sh
+      - .github/workflows/macos.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Build and verify the app
+        run: |
+          log="$RUNNER_TEMP/notchbattery-build.log"
+          if ./build.sh >"$log" 2>&1; then
+            cat "$log"
+          else
+            cat "$log"
+            message=$(tail -n 40 "$log")
+            message=${message//%/%25}
+            message=${message//$'\r'/%0D}
+            message=${message//$'\n'/%0A}
+            printf '::error::%s\n' "$message"
+            exit 1
+          fi
+      - name: Package and verify the archive
+        run: |
+          ditto -c -k --keepParent NotchBattery.app NotchBattery.zip
+          unzip -t NotchBattery.zip
+          unpacked=$(mktemp -d)
+          ditto -x -k NotchBattery.zip "$unpacked"
+          codesign --verify --strict "$unpacked/NotchBattery.app"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: NotchBattery
+          path: NotchBattery.zip
+          if-no-files-found: error
