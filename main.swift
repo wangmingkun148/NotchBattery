@@ -32,6 +32,9 @@ let flowDotSize: CGFloat = 1.5    // 小点直径 (pt)
 let flowSpacing: CGFloat = 12     // 小点间距 (pt)
 let flowSpeed: CGFloat = 24       // 流动速度 (pt/秒)
 let flowGlow: CGFloat = 3         // 小点辉光半径 (pt)，0 = 无
+// 接着电源但没在充电（充电器功率不够等）：小点更慢、更暗
+let idleFlowSpeed: CGFloat = 5    // 流动速度 (pt/秒)
+let idleFlowAlpha: Float = 0.35   // 透明度 0–1
 
 // 调试：--level 50 固定显示 50%，--charging 模拟充电，--lowpower / --highpower 模拟模式
 let args = CommandLine.arguments
@@ -39,6 +42,7 @@ let levelOverride: Int? = args.firstIndex(of: "--level").flatMap { i in
     i + 1 < args.count ? Int(args[i + 1]) : nil
 }
 let chargingOverride = args.contains("--charging")
+let pluggedOverride = args.contains("--plugged")   // 模拟接着电但没在充电
 let lowPowerOverride = args.contains("--lowpower")
 let highPowerOverride = args.contains("--highpower")
 
@@ -83,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let bar = CAShapeLayer()
     let lineGroup = CALayer()   // 装 glow + bar
     let flow = CAShapeLayer()   // 充电时空段上流动的小点
+    var flowMode = -1           // 0 不显示 / 1 只接电 / 2 充电中
     var source: CFRunLoopSource?
     var notchRect = NSRect.zero   // 屏幕坐标
     var targetAlpha: CGFloat = 0
@@ -275,6 +280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard var b = readBattery() else { return }
         if let lv = levelOverride { b.level = max(0, min(100, lv)) }
         if chargingOverride { b.charging = true }
+        if pluggedOverride { b.charging = false; b.onAC = true }
 
         let lowPower = lowPowerOverride || ProcessInfo.processInfo.isLowPowerModeEnabled
         let highPower = highPowerOverride || (!lowPower && highPowerMode(onAC: b.onAC))
@@ -287,17 +293,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             l.strokeEnd = CGFloat(b.level) / 100
         }
 
-        // 充电时空段上的小点流向线头
+        // 插着电时空段上的小点流向线头：真在充电 → 正常速度；只接电没充 → 慢且暗
         flow.strokeColor = color.cgColor
         flow.shadowColor = color.cgColor
         flow.strokeStart = CGFloat(b.level) / 100
-        flow.isHidden = !b.charging || b.level >= 100
-        if flow.isHidden {
-            flow.removeAnimation(forKey: "flow")
-        } else if flow.animation(forKey: "flow") == nil {
+        let mode = (!b.onAC && !b.charging) || b.level >= 100 ? 0 : b.charging ? 2 : 1
+        flow.isHidden = mode == 0
+        flow.opacity = mode == 1 ? idleFlowAlpha : 1
+        if mode != flowMode { flow.removeAnimation(forKey: "flow"); flowMode = mode }
+        if mode != 0, flow.animation(forKey: "flow") == nil {
             let a = CABasicAnimation(keyPath: "lineDashPhase")
             a.fromValue = 0; a.toValue = flowSpacing
-            a.duration = Double(flowSpacing / flowSpeed); a.repeatCount = .infinity
+            a.duration = Double(flowSpacing / (mode == 2 ? flowSpeed : idleFlowSpeed)); a.repeatCount = .infinity
             flow.add(a, forKey: "flow")
         }
         // 高电量模式时辉光慢速闪烁
