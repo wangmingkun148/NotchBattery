@@ -83,22 +83,15 @@ cat > "$plist" <<'EOF'
 </dict></plist>
 EOF
 minimum_macos=$(plutil -extract LSMinimumSystemVersion raw -o - "$plist")
-for arch in arm64 x86_64; do
-    xcrun --sdk macosx swiftc -O -target "$arch-apple-macosx$minimum_macos" main.swift -o "$build_stage/$arch"
-done
-xcrun lipo -create -output "$binary" "$build_stage/arm64" "$build_stage/x86_64"
-# 新版 lipo 的 -verify_arch 一次只接受一个架构，逐个校验以兼容新旧 Xcode
-for arch in arm64 x86_64; do
-    xcrun lipo "$binary" -verify_arch "$arch"
-done
-for arch in arm64 x86_64; do
-    if ! xcrun vtool -arch "$arch" -show-build "$binary" |
-        awk -v minimum="$minimum_macos" '$1 == "minos" && ($2 == minimum || $2 == minimum ".0") { supported = 1 }
-                                         END { exit !supported }'; then
-        print -u2 "Unexpected macOS deployment target in $arch binary (expected $minimum_macos)."
-        exit 1
-    fi
-done
+# 只编译 Apple 芯片版本（带刘海的 Mac 都是 Apple 芯片）
+xcrun --sdk macosx swiftc -O -target "arm64-apple-macosx$minimum_macos" main.swift -o "$binary"
+xcrun lipo "$binary" -verify_arch arm64
+if ! xcrun vtool -show-build "$binary" |
+    awk -v minimum="$minimum_macos" '$1 == "minos" && ($2 == minimum || $2 == minimum ".0") { supported = 1 }
+                                     END { exit !supported }'; then
+    print -u2 "Unexpected macOS deployment target (expected $minimum_macos)."
+    exit 1
+fi
 codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
 

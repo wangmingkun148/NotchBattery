@@ -35,6 +35,6 @@ v1.0 要求带刘海的 Mac，运行 macOS 12 或更高版本。
 ./build.sh
 ```
 
-需要在 macOS 上安装 Xcode 命令行工具（`xcode-select --install`）。脚本生成包含 arm64 和 x86_64 的通用应用，验证两种架构的部署目标均为 macOS 12.0，然后签名并校验应用包。所有检查通过后才替换仓库目录和 `~/Applications` 中的应用。替换过程中出错时，脚本会尝试恢复上一版。
+需要在 macOS 上安装 Xcode 命令行工具（`xcode-select --install`）。脚本只生成 Apple 芯片（arm64）版本，验证部署目标为 macOS 12.0，然后签名并校验应用包。所有检查通过后才替换仓库目录和 `~/Applications` 中的应用。替换过程中出错时，脚本会尝试恢复上一版。
 
 线宽、辉光、圆角、渐显时长等参数都在 `main.swift` 顶部，改完重新编译即可。调试参数：`--level 50` 固定显示 50%，`--charging` 模拟充电，`--plugged` 模拟接电但没充，`--lowpower` / `--highpower` 模拟能耗模式。
