@@ -28,12 +28,24 @@ let startupShow: Double = 1.5     // 启动后先亮几秒提示已打开，设 
 let lowBattery = 20               // 低于这个电量变红（开了低电量模式仍显示黄色）
 let blinkPeriod: Double = 4       // 高性能模式下光晕闪烁周期 (秒)
 
-// 调试参数：--level 50 固定电量，--charging 模拟充电，--lowpower / --highpower 模拟电源模式
+// 插着电时，线还没画到的那段上有小点往线头流
+let flowDotSize: CGFloat = 1.5    // 小点直径 (pt)
+let flowSpacing: CGFloat = 24     // 小点间距 (pt)
+let flowSpeed: CGFloat = 24       // 正在充电时的流速 (pt/秒)
+let flowGlow: CGFloat = 3         // 小点光晕模糊半径 (pt)，每个点下面垫一个同色模糊大点，设 0 关闭
+let flowGlowSize: CGFloat = 4     // 光晕大点直径 (pt)，越大越亮
+let flowGlowAlpha: Float = 0.8    // 光晕强度 (0-1)
+// 接着电但没在充（比如充电器功率不够）：小点流得慢、颜色暗
+let idleFlowSpeed: CGFloat = 5    // 流速 (pt/秒)
+let idleFlowAlpha: Float = 0.35   // 透明度 (0-1)
+
+// 调试参数：--level 50 固定电量，--charging 模拟充电，--plugged 模拟接着电但没在充，--lowpower / --highpower 模拟电源模式
 let args = CommandLine.arguments
 let levelOverride: Int? = args.firstIndex(of: "--level").flatMap { i in
     i + 1 < args.count ? Int(args[i + 1]) : nil
 }
 let chargingOverride = args.contains("--charging")
+let pluggedOverride = args.contains("--plugged")
 let lowPowerOverride = args.contains("--lowpower")
 let highPowerOverride = args.contains("--highpower")
 
@@ -89,7 +101,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let track = CAShapeLayer()
     let glow = CAShapeLayer()   // 垫在下面的宽模糊层，做出外发光
     let bar = CAShapeLayer()
-    let lineGroup = CALayer()   // 装 glow 和 bar，整体做充电呼吸，glow 单独闪，可以叠加
+    let lineGroup = CALayer()   // 装 glow 和 bar
+    let flow = CAShapeLayer()   // 插电时空段上流动的小点
+    let flowHalo = CAShapeLayer() // 跟着小点一起动的模糊大点，做光晕
+    let flowGroup = CALayer()   // 装 flowHalo 和 flow，统一控制显示和亮度
+    private var flowMode = -1   // 0 不显示 / 1 只接电 / 2 充电中 / -1 待定
     private var source: CFRunLoopSource?
     private var mouseMonitor: Any?
     private var battery: Battery?
@@ -225,7 +241,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         lineGroup.removeFromSuperlayer()
         lineGroup.frame = view.bounds
-        for l in [track, glow, bar] {
+        flowGroup.removeFromSuperlayer()
+        flowGroup.frame = view.bounds
+        for l in [track, glow, bar, flowHalo, flow] {
             l.removeFromSuperlayer()
             l.frame = view.bounds
             l.path = path
@@ -248,6 +266,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bar.shadowOffset = .zero
         bar.shadowRadius = 2
         bar.shadowOpacity = glowRadius > 0 ? 1 : 0
+        // 小点 = 长度 0 的虚线段 + 圆头；虚线相位匀速增加，点就沿路径往起点方向移动
+        view.layer!.addSublayer(flowGroup)
+        flowGroup.addSublayer(flowHalo)
+        flowGroup.addSublayer(flow)
+        for l in [flowHalo, flow] {
+            l.lineDashPattern = [0, NSNumber(value: Double(flowSpacing))]
+            l.strokeEnd = 1
+            l.removeAllAnimations()
+        }
+        flow.lineWidth = flowDotSize
+        flow.shadowOffset = .zero
+        flow.shadowRadius = 1
+        flow.shadowOpacity = flowGlow > 0 ? 1 : 0
+        flowHalo.lineWidth = flowGlowSize
+        flowHalo.opacity = flowGlow > 0 ? flowGlowAlpha : 0
+        flowHalo.filters = flowGlow > 0 ? [CIFilter(name: "CIGaussianBlur", parameters: [kCIInputRadiusKey: flowGlow / 2])!] : nil
+        flowGroup.isHidden = true
+        flowMode = -1
 
         window = w
         updateVisibility()
@@ -319,11 +355,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             glow.strokeColor = strokeColor
             bar.strokeColor = strokeColor
             bar.shadowColor = strokeColor
+            for l in [flowHalo, flow] { l.strokeColor = strokeColor; l.shadowColor = strokeColor }
             renderedColor = color
         }
         if level != renderedLevel {
             glow.strokeEnd = CGFloat(level) / 100
             bar.strokeEnd = CGFloat(level) / 100
+            flowHalo.strokeStart = CGFloat(level) / 100
+            flow.strokeStart = CGFloat(level) / 100
             renderedLevel = level
         }
     }
@@ -364,12 +403,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateAnimations() {
         let visible = window?.isVisible == true && (renderedLevel ?? 0) > 0
-        let charging = chargingOverride || battery?.charging == true
-        // 充电时整条线缓慢呼吸
-        setLoop(on: visible && charging, layer: lineGroup, key: "pulse", from: 1, to: 0.35, half: 1.4)
+        let charging = !pluggedOverride && (chargingOverride || battery?.charging == true)
+        let onAC = pluggedOverride || battery?.onAC == true
+        // 插着电时空段上的小点往线头流：正在充电流得快，只接电没在充就慢且暗，线条隐藏时停掉
+        let mode = !visible || (renderedLevel ?? 100) >= 100 || !(charging || onAC) ? 0 : charging ? 2 : 1
+        setFlow(mode)
         // 高性能模式下外发光慢闪
         setLoop(on: visible && glowRadius > 0 && (highPowerOverride || highPower),
                 layer: glow, key: "blink", from: glow.opacity, to: glow.opacity * 0.1, half: blinkPeriod / 2)
+    }
+
+    private func setFlow(_ mode: Int) {
+        guard mode != flowMode else { return }
+        flowMode = mode
+        for l in [flowHalo, flow] { l.removeAnimation(forKey: "flow") }
+        flowGroup.isHidden = mode == 0
+        guard mode != 0 else { return }
+        flowGroup.opacity = mode == 1 ? idleFlowAlpha : 1
+        // 同一时刻加到两层上，起点一致，光晕和点始终对齐
+        let a = CABasicAnimation(keyPath: "lineDashPhase")
+        a.fromValue = 0; a.toValue = flowSpacing
+        a.duration = Double(flowSpacing / (mode == 2 ? flowSpeed : idleFlowSpeed)); a.repeatCount = .infinity
+        a.beginTime = flow.convertTime(CACurrentMediaTime(), from: nil)
+        flowHalo.add(a, forKey: "flow")
+        flow.add(a, forKey: "flow")
     }
 
     func setLoop(on: Bool, layer: CALayer, key: String, from: Float, to: Float, half: Double) {

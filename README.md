@@ -8,7 +8,8 @@ Shows battery level as a thin glowing line around the MacBook notch. Stays hidde
 
 - 满电时沿着刘海左、下、右三边画满，电量越低线越短
 - 平时绿色，电量低于 20% 变红，开了低电量模式变黄
-- 充电时整条线缓慢呼吸；高性能模式下外圈光晕会慢闪，不过依赖私有接口，不是所有机型都能识别
+- 插着电时，线还没画到的那段上会有带光晕的小点往线头流：正在充电就亮、流得快；接着电但没在充（比如充电器功率不够）就暗、流得慢
+- 高性能模式下外圈光晕会慢闪，不过依赖私有接口，不是所有机型都能识别
 - 底部圆角和顶部外弯弧度是照着 16 寸 MacBook Pro 实拍量出来的，其他机型和缩放下按刘海高度等比适配
 - 电量靠系统通知更新，线条藏起来后自动停掉动画和定时器，平时基本不耗电，只有显示时才每 5 秒查一次高性能模式
 
@@ -30,6 +31,6 @@ Shows battery level as a thin glowing line around the MacBook notch. Stays hidde
 ./build.sh
 ```
 
-需要 macOS 和 Xcode 命令行工具（`xcode-select --install`）。脚本会编出 arm64 + x86_64 通用包，签名校验通过后再分别放到当前目录和 `~/Applications`，中途出错会自动回滚旧版。
+需要 macOS 和 Xcode 命令行工具（`xcode-select --install`）。脚本只编 Apple 芯片（arm64）版本，签名校验通过后再分别放到当前目录和 `~/Applications`，中途出错会自动回滚旧版。
 
-线宽、光晕、圆角、淡入淡出时长这些参数都在 `main.swift` 最上面，想微调改完重编就行。调试可以直接传参：`--level 50` 固定电量，`--charging` 模拟充电，`--lowpower` 和 `--highpower` 用来模拟低电量或高性能模式。
+线宽、光晕、圆角、淡入淡出时长这些参数都在 `main.swift` 最上面，想微调改完重编就行。调试可以直接传参：`--level 50` 固定电量，`--charging` 模拟充电，`--plugged` 模拟接着电但没在充，`--lowpower` 和 `--highpower` 用来模拟低电量或高性能模式。
