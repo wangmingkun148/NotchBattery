@@ -87,7 +87,7 @@ for arch in arm64 x86_64; do
     xcrun --sdk macosx swiftc -O -target "$arch-apple-macosx$minimum_macos" main.swift -o "$build_stage/$arch"
 done
 xcrun lipo -create -output "$binary" "$build_stage/arm64" "$build_stage/x86_64"
-xcrun lipo -verify_arch arm64 x86_64 "$binary"
+xcrun lipo "$binary" -verify_arch arm64 x86_64
 for arch in arm64 x86_64; do
     if ! xcrun vtool -arch "$arch" -show-build "$binary" |
         awk -v minimum="$minimum_macos" '$1 == "minos" && ($2 == minimum || $2 == minimum ".0") { supported = 1 }
