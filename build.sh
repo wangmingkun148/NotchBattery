@@ -1,10 +1,10 @@
 #!/bin/zsh
-# 编译并打包成 NotchBattery.app（不在 Dock 显示）
+# 编译打包 NotchBattery.app（不在 Dock 显示）
 set -e -o pipefail
 cd "${0:A:h}"
 
 if [[ $(uname -s) != Darwin ]]; then
-    print -u2 "NotchBattery requires macOS and the Xcode command line tools."
+    print -u2 "macOS only (requires Xcode Command Line Tools)."
     exit 1
 fi
 
@@ -16,7 +16,7 @@ build_stage=
 install_stage=
 publishing=0
 
-# 暂存目录与各自的目标在同一文件系统上，替换时只需移动目录。
+# 临时目录建在目标同级目录下，同一文件系统内可以直接 mv 替换
 replace_app() {
     local staging=$1 destination=$2
     if [[ -e "$destination" || -L "$destination" ]]; then
@@ -41,11 +41,11 @@ finish() {
     trap '' HUP INT TERM
     if (( publishing )); then
         if ! restore_app "$install_stage" "$installed_app"; then
-            print -u2 "Installation rollback failed. Recovery files: $install_stage"
+            print -u2 "failed to roll back $installed_app; backup left in $install_stage"
             install_stage=
         fi
         if ! restore_app "$build_stage" "$checkout_app"; then
-            print -u2 "Build rollback failed. Recovery files: $build_stage"
+            print -u2 "failed to roll back $checkout_app; backup left in $build_stage"
             build_stage=
         fi
     fi
@@ -92,7 +92,7 @@ for arch in arm64 x86_64; do
     if ! xcrun vtool -arch "$arch" -show-build "$binary" |
         awk -v minimum="$minimum_macos" '$1 == "minos" && ($2 == minimum || $2 == minimum ".0") { supported = 1 }
                                          END { exit !supported }'; then
-        print -u2 "Unexpected macOS deployment target in $arch binary (expected $minimum_macos)."
+        print -u2 "$arch binary minos mismatch (expected $minimum_macos)"
         exit 1
     fi
 done
@@ -104,12 +104,12 @@ install_stage=$(mktemp -d "$applications_dir/.notchbattery-install.XXXXXXXX")
 ditto "$bundle" "$install_stage/$app"
 codesign --verify --strict "$install_stage/$app"
 
-# 串行替换，避免同一用户同时运行两个构建脚本时互相覆盖备份。
+# 加锁避免同时跑两个 build.sh 时互相覆盖
 zmodload zsh/system
 lock_file="$applications_dir/.notchbattery-build.lock"
 touch "$lock_file"
 if ! zsystem flock -t 10 "$lock_file"; then
-    print -u2 "Another NotchBattery build is publishing. Try again once it finishes."
+    print -u2 "another build is updating $app, try again in a moment"
     exit 1
 fi
 publishing=1
