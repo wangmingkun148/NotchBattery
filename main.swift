@@ -29,7 +29,7 @@ let lowBattery = 20               // 低于此电量（且没开低电量模式�
 let blinkPeriod: Double = 4       // 高电量模式下辉光一次明暗循环的秒数
 // 充电：空着的那段路径上有小点从末端流向线头
 let flowDotSize: CGFloat = 1.5    // 小点直径 (pt)
-let flowSpacing: CGFloat = 12     // 小点间距 (pt)
+let flowSpacing: CGFloat = 24     // 小点间距 (pt)
 let flowSpeed: CGFloat = 24       // 流动速度 (pt/秒)
 let flowGlow: CGFloat = 3         // 小点辉光半径 (pt)，0 = 无
 // 接着电源但没在充电（充电器功率不够等）：小点更慢、更暗
