@@ -135,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let app = Unmanaged<AppDelegate>.fromOpaque(ctx).takeUnretainedValue()
             DispatchQueue.main.async { app.refreshBattery() }
         }, ctx)?.takeRetainedValue() {
-            CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes)
+            CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
             source = src
         }
         NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
