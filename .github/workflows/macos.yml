@@ -21,7 +21,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Build and verify the app
+      - name: Build
         run: |
           log="$RUNNER_TEMP/notchbattery-build.log"
           if ./build.sh >"$log" 2>&1; then
@@ -35,7 +35,7 @@ jobs:
             printf '::error::%s\n' "$message"
             exit 1
           fi
-      - name: Package and verify the archive
+      - name: Package zip
         run: |
           ditto -c -k --keepParent NotchBattery.app NotchBattery.zip
           unzip -t NotchBattery.zip
