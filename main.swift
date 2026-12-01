@@ -31,7 +31,9 @@ let blinkPeriod: Double = 4       // 高电量模式下辉光一次明暗循环�
 let flowDotSize: CGFloat = 1.5    // 小点直径 (pt)
 let flowSpacing: CGFloat = 24     // 小点间距 (pt)
 let flowSpeed: CGFloat = 24       // 流动速度 (pt/秒)
-let flowGlow: CGFloat = 3         // 小点辉光半径 (pt)，0 = 无
+let flowGlow: CGFloat = 3         // 小点辉光：每个点下面垫一个同色模糊大点，模糊半径 (pt)，0 = 无
+let flowGlowSize: CGFloat = 4     // 模糊大点的直径 (pt)，越大光晕越大越亮
+let flowGlowAlpha: Float = 0.8    // 光晕强度 0–1
 // 接着电源但没在充电（充电器功率不够等）：小点更慢、更暗
 let idleFlowSpeed: CGFloat = 5    // 流动速度 (pt/秒)
 let idleFlowAlpha: Float = 0.35   // 透明度 0–1
@@ -87,6 +89,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let bar = CAShapeLayer()
     let lineGroup = CALayer()   // 装 glow + bar
     let flow = CAShapeLayer()   // 充电时空段上流动的小点
+    let flowHalo = CAShapeLayer() // 小点下面同步移动的模糊大点 = 光晕
+    let flowGroup = CALayer()   // 装 flowHalo + flow，统一控制显示和亮度
     var flowMode = -1           // 0 不显示 / 1 只接电 / 2 充电中
     var source: CFRunLoopSource?
     var notchRect = NSRect.zero   // 屏幕坐标
@@ -205,7 +209,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         lineGroup.removeFromSuperlayer()
         lineGroup.frame = view.bounds
-        for l in [track, glow, bar, flow] {
+        flowGroup.removeFromSuperlayer()
+        flowGroup.frame = view.bounds
+        for l in [track, glow, bar, flowHalo, flow] {
             l.removeFromSuperlayer()
             l.frame = view.bounds
             l.path = path
@@ -218,16 +224,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         view.layer!.addSublayer(lineGroup)
         lineGroup.addSublayer(glow)
         lineGroup.addSublayer(bar)
-        view.layer!.addSublayer(flow)
+        view.layer!.addSublayer(flowGroup)
+        flowGroup.addSublayer(flowHalo)
+        flowGroup.addSublayer(flow)
         // 小点 = 长度 0 的虚线段 + 圆头；虚线相位匀速增加，点就沿路径往起点方向移动
+        for l in [flowHalo, flow] {
+            l.lineDashPattern = [0, NSNumber(value: Double(flowSpacing))]
+            l.strokeEnd = 1
+            l.removeAllAnimations()
+        }
         flow.lineWidth = flowDotSize
-        flow.lineDashPattern = [0, NSNumber(value: Double(flowSpacing))]
-        flow.strokeEnd = 1
         flow.shadowOffset = .zero
-        flow.shadowRadius = flowGlow
+        flow.shadowRadius = 1
         flow.shadowOpacity = flowGlow > 0 ? 1 : 0
-        flow.isHidden = true
-        flow.removeAllAnimations()
+        flowHalo.lineWidth = flowGlowSize
+        flowHalo.opacity = flowGlow > 0 ? flowGlowAlpha : 0
+        flowHalo.filters = flowGlow > 0 ? [CIFilter(name: "CIGaussianBlur", parameters: [kCIInputRadiusKey: flowGlow / 2])!] : nil
+        flowGroup.isHidden = true
         track.strokeColor = NSColor.white.withAlphaComponent(trackAlpha).cgColor
         track.lineCap = .butt
         // 辉光：宽线做高斯模糊（边缘柔和，不会像一条粗线）；细线本身再带一圈紧贴的小光晕
@@ -294,17 +307,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // 插着电时空段上的小点流向线头：真在充电 → 正常速度；只接电没充 → 慢且暗
-        flow.strokeColor = color.cgColor
-        flow.shadowColor = color.cgColor
-        flow.strokeStart = CGFloat(b.level) / 100
+        for l in [flowHalo, flow] {
+            l.strokeColor = color.cgColor
+            l.shadowColor = color.cgColor
+            l.strokeStart = CGFloat(b.level) / 100
+        }
         let mode = (!b.onAC && !b.charging) || b.level >= 100 ? 0 : b.charging ? 2 : 1
-        flow.isHidden = mode == 0
-        flow.opacity = mode == 1 ? idleFlowAlpha : 1
-        if mode != flowMode { flow.removeAnimation(forKey: "flow"); flowMode = mode }
+        flowGroup.isHidden = mode == 0
+        flowGroup.opacity = mode == 1 ? idleFlowAlpha : 1
+        if mode != flowMode { [flowHalo, flow].forEach { $0.removeAnimation(forKey: "flow") }; flowMode = mode }
         if mode != 0, flow.animation(forKey: "flow") == nil {
+            // 同一时刻加到两层上，起点一致，光晕和点始终对齐
             let a = CABasicAnimation(keyPath: "lineDashPhase")
             a.fromValue = 0; a.toValue = flowSpacing
             a.duration = Double(flowSpacing / (mode == 2 ? flowSpeed : idleFlowSpeed)); a.repeatCount = .infinity
+            a.beginTime = flow.convertTime(CACurrentMediaTime(), from: nil)
+            flowHalo.add(a, forKey: "flow")
             flow.add(a, forKey: "flow")
         }
         // 高电量模式时辉光慢速闪烁
