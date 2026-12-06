@@ -137,9 +137,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         showUntil = CACurrentMediaTime() + startupShow
         DispatchQueue.main.asyncAfter(deadline: .now() + startupShow + 0.05) { [weak self] in self?.updateVisibility() }
-        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]) { [weak self] _ in
-            self?.updateVisibility()
-        }
         NotificationCenter.default.addObserver(self, selector: #selector(rebuild),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
 
@@ -167,6 +164,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let mouseMonitor = mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
     }
 
+    // 只在有刘海窗口时监听鼠标，合盖外接显示器时不唤醒进程
+    private func updateMouseMonitor() {
+        if window != nil {
+            guard mouseMonitor == nil else { return }
+            mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]) { [weak self] _ in
+                self?.updateVisibility()
+            }
+        } else if let monitor = mouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseMonitor = nil
+        }
+    }
+
     // 找到带刘海的内建屏，按刘海位置建窗口并画路径
     @objc func rebuild() {
         fadeTimer?.invalidate()
@@ -177,7 +187,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateAnimations()
         guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }),
               let left = screen.auxiliaryTopLeftArea,
-              let right = screen.auxiliaryTopRightArea else { return }
+              let right = screen.auxiliaryTopRightArea else {
+            updateMouseMonitor()
+            return
+        }
 
         let f = screen.frame
         let notchH = screen.safeAreaInsets.top
@@ -239,10 +252,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             path.addLine(to: CGPoint(x: x1 + o, y: top))
         }
 
-        lineGroup.removeFromSuperlayer()
-        lineGroup.frame = view.bounds
-        flowGroup.removeFromSuperlayer()
-        flowGroup.frame = view.bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for g in [lineGroup, flowGroup] {
+            g.removeFromSuperlayer()
+            g.frame = view.bounds
+            g.contentsScale = screen.backingScaleFactor
+        }
+        lineGroup.isHidden = (renderedLevel ?? 0) == 0
         for l in [track, glow, bar, flowHalo, flow] {
             l.removeFromSuperlayer()
             l.frame = view.bounds
@@ -283,9 +300,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         flowHalo.opacity = flowGlow > 0 ? flowGlowAlpha : 0
         flowHalo.filters = flowGlow > 0 ? [CIFilter(name: "CIGaussianBlur", parameters: [kCIInputRadiusKey: flowGlow / 2])!] : nil
         flowGroup.isHidden = true
+        CATransaction.commit()
         flowMode = -1
 
         window = w
+        updateMouseMonitor()
         updateVisibility()
     }
 
@@ -359,6 +378,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             renderedColor = color
         }
         if level != renderedLevel {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            lineGroup.isHidden = level == 0
+            CATransaction.commit()
             glow.strokeEnd = CGFloat(level) / 100
             bar.strokeEnd = CGFloat(level) / 100
             flowHalo.strokeStart = CGFloat(level) / 100
@@ -402,24 +425,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func updateAnimations() {
-        let visible = window?.isVisible == true && (renderedLevel ?? 0) > 0
+        let visible = window?.isVisible == true
+        let level = renderedLevel
         let charging = !pluggedOverride && (chargingOverride || battery?.charging == true)
         let onAC = pluggedOverride || battery?.onAC == true
         // 插着电时空段上的小点往线头流：正在充电流得快，只接电没在充就慢且暗，线条隐藏时停掉
-        let mode = !visible || (renderedLevel ?? 100) >= 100 || !(charging || onAC) ? 0 : charging ? 2 : 1
+        let mode = !visible || (level ?? 100) >= 100 || !(charging || onAC) ? 0 : charging ? 2 : 1
         setFlow(mode)
         // 高性能模式下外发光慢闪
-        setLoop(on: visible && glowRadius > 0 && (highPowerOverride || highPower),
+        setLoop(on: visible && (level ?? 0) > 0 && glowRadius > 0 && (highPowerOverride || highPower),
                 layer: glow, key: "blink", from: glow.opacity, to: glow.opacity * 0.1, half: blinkPeriod / 2)
     }
 
     private func setFlow(_ mode: Int) {
         guard mode != flowMode else { return }
         flowMode = mode
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         for l in [flowHalo, flow] { l.removeAnimation(forKey: "flow") }
         flowGroup.isHidden = mode == 0
+        if mode != 0 { flowGroup.opacity = mode == 1 ? idleFlowAlpha : 1 }
+        CATransaction.commit()
         guard mode != 0 else { return }
-        flowGroup.opacity = mode == 1 ? idleFlowAlpha : 1
         // 同一时刻加到两层上，起点一致，光晕和点始终对齐
         let a = CABasicAnimation(keyPath: "lineDashPhase")
         a.fromValue = 0; a.toValue = flowSpacing
