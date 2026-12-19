@@ -17,7 +17,7 @@ Shows battery level as a thin glowing line around the MacBook notch. Stays hidde
 
 需要带刘海的 Mac，系统 macOS 12 及以上。
 
-1. 去 [Release v1.0](../../releases/tag/v1.0) 下载 `NotchBattery.zip`，解压后把 `NotchBattery.app` 拖进「应用程序」。如果之前装过，先退掉旧版再覆盖
+1. 去 [最新版本](https://github.com/wangmingkun148/NotchBattery/releases/latest) 下载 `NotchBattery.zip`，解压后把 `NotchBattery.app` 拖进「应用程序」。如果之前装过，先退掉旧版再覆盖
 2. 软件没做 Apple 公证，第一次打开会被系统拦住，去「系统设置 > 隐私与安全性」里点「仍要打开」就行
 3. 想开机自启的话，在「系统设置 > 通用 > 登录项」的「登录时打开」里把 NotchBattery 加进去
 

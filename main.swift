@@ -108,7 +108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var flowMode = -1   // 0 不显示 / 1 只接电 / 2 充电中 / -1 待定
     private var source: CFRunLoopSource?
     private var mouseMonitor: Any?
+    private var pendingRefresh: DispatchWorkItem?
     private var battery: Battery?
+    private var batteryReadFailed = false
     private var lowPower = lowPowerOverride || ProcessInfo.processInfo.isLowPowerModeEnabled
     private var highPower = false
     private var renderedLevel: Int?
@@ -140,8 +142,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]) { [weak self] _ in
             self?.updateVisibility()
         }
-        NotificationCenter.default.addObserver(self, selector: #selector(rebuild),
+        NotificationCenter.default.addObserver(self, selector: #selector(displayChanged(_:)),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.screensDidWakeNotification] {
+            workspace.addObserver(self, selector: #selector(displayChanged(_:)), name: name, object: nil)
+        }
 
         // 正常靠系统通知刷电量，注册失败就在线条显示时定时重试
         let ctx = Unmanaged.passUnretained(self).toOpaque()
@@ -157,37 +163,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { self?.refreshLowPowerMode() }
         }
         refreshBattery()
-        rebuild()
+        refreshOverlay()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        pendingRefresh?.cancel()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         fadeTimer?.invalidate()
         visibleTimer?.invalidate()
         if let source = source { CFRunLoopSourceInvalidate(source) }
         if let mouseMonitor = mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
     }
 
-    // 找到带刘海的内建屏，按刘海位置建窗口并画路径
-    @objc func rebuild() {
+    @objc private func displayChanged(_ note: Notification) {
+        // 切换桌面时鼠标可能一直没动，转场结束后再校正一次窗口层级。
+        if note.name == NSWorkspace.activeSpaceDidChangeNotification {
+            updateVisibility(restoreOrder: true)
+        }
+        scheduleRefresh()
+    }
+
+    private func scheduleRefresh(retries: Int = 2) {
+        pendingRefresh?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.pendingRefresh = nil
+            self.refreshOverlay(retries: retries)
+            if self.window != nil { self.refreshBattery() }
+        }
+        pendingRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    private func removeOverlay() {
         fadeTimer?.invalidate()
         fadeTimer = nil
         window?.orderOut(nil)
         window = nil
         updateVisibleChecks()
         updateAnimations()
+    }
+
+    // 屏幕参数可能在转场中短暂缺失，确认没有刘海屏后才移除窗口。
+    private func refreshOverlay(retries: Int = 2) {
         guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }),
               let left = screen.auxiliaryTopLeftArea,
-              let right = screen.auxiliaryTopRightArea else { return }
+              let right = screen.auxiliaryTopRightArea else {
+            if retries > 0 {
+                scheduleRefresh(retries: retries - 1)
+            } else {
+                removeOverlay()
+            }
+            return
+        }
 
         let f = screen.frame
         let notchH = screen.safeAreaInsets.top
         let notchMinX = f.minX + left.width
         let notchW = f.width - left.width - right.width
         let pad = glowWidth + gap + glowRadius * 2 + 2
-        notchRect = NSRect(x: notchMinX, y: f.maxY - notchH, width: notchW, height: notchH)
+        let rect = NSRect(x: notchMinX, y: f.maxY - notchH, width: notchW, height: notchH)
 
         let frame = NSRect(x: notchMinX - pad, y: f.maxY - notchH - pad,
                            width: notchW + pad * 2, height: notchH + pad)
+        if notchRect == rect, window?.frame == frame, track.contentsScale == screen.backingScaleFactor {
+            updateVisibility(restoreOrder: true)
+            return
+        }
+        removeOverlay()
+        notchRect = rect
         let w = OverlayWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
         w.isOpaque = false
         w.backgroundColor = .clear
@@ -290,7 +334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     // 按鼠标到刘海的距离算目标透明度
-    func updateVisibility() {
+    func updateVisibility(restoreOrder: Bool = false) {
         guard let w = window else { return }
         let p = NSEvent.mouseLocation
         let dx = max(notchRect.minX - p.x, 0, p.x - notchRect.maxX)
@@ -298,6 +342,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let d = (dx * dx + dy * dy).squareRoot()
         targetAlpha = min(1, max(0, (hideBeyond - d) / (hideBeyond - showWithin)))
         if CACurrentMediaTime() < showUntil { targetAlpha = 1 }
+
+        // 透明度不变时不会进入 fadeStep，仍需恢复被系统移出前台的窗口。
+        if targetAlpha > 0, w.alphaValue > 0, restoreOrder || !w.isVisible {
+            showOverlay(w)
+        }
 
         // 限制淡入淡出速度，用定时器逐帧推进
         if fadeTimer == nil, w.alphaValue != targetAlpha,
@@ -319,11 +368,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         lastTick = now
         w.alphaValue = next
         if next > 0, !w.isVisible {
-            w.orderFrontRegardless()
-            if needsBatteryRetry { refreshBattery() }
-            updateVisibleChecks()
-            updateAnimations()
-        } else if next == 0, w.isVisible {
+            showOverlay(w)
+        } else if next == 0 {
             w.orderOut(nil)
             updateVisibleChecks()
             updateAnimations()
@@ -331,11 +377,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if next == targetAlpha { fadeTimer?.invalidate(); fadeTimer = nil }
     }
 
+    private func showOverlay(_ w: OverlayWindow) {
+        w.orderFrontRegardless()
+        if needsBatteryRetry { refreshBattery() }
+        updateVisibleChecks()
+        updateAnimations()
+    }
+
     private func refreshBattery() {
         let previousSource = battery?.onAC
-        if let reading = readBattery() { battery = reading }
+        let wasRetrying = needsBatteryRetry
+        let reading = readBattery()
+        batteryReadFailed = reading == nil
+        if let reading = reading { battery = reading }
         updateBatteryLine()
-        if previousSource != battery?.onAC { updateVisibleChecks() }
+        if previousSource != battery?.onAC || wasRetrying != needsBatteryRetry { updateVisibleChecks() }
         updateAnimations()
     }
 
@@ -367,7 +423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private var needsBatteryRetry: Bool { source == nil || battery == nil }
+    private var needsBatteryRetry: Bool { source == nil || battery == nil || batteryReadFailed }
 
     private var canCheckHighPower: Bool {
         glowRadius > 0 && !highPowerOverride && !lowPower && battery != nil && copyPowerPreferences != nil
